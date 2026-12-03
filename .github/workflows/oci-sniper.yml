@@ -3,26 +3,48 @@ name: OCI A1 Sniper
 # Safe for public repos:
 #  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
 #  - no pull_request trigger, so forks can never get the secrets
-#  - the script redacts OCIDs / IPs / emails from everything it prints
+#  - the script redacts OCIDs / IPs / emails / keys from everything it prints
 
 on:
   schedule:
-    # Every 15 min. GitHub cron is best-effort and can start a few minutes late.
+    # Every 15 min. GitHub cron is best-effort: runs can start late or be skipped.
+    # Change the expression here to change the schedule (see README).
     - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: write # lets the job disable this workflow after success
 
+# One provisioning attempt at a time. A queued run waits for the running one, and
+# the script re-checks for an existing instance before every launch, so a queued
+# scheduled run never creates a duplicate.
 concurrency:
-  group: oci-sniper
+  group: oci-sniper-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
-  snipe:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  snipe:
+    needs: test
+    runs-on: ubuntu-latest
+    # RUN_MINUTES (default 25) + RUNNING_TIMEOUT (10 min) + setup must fit in here.
+    timeout-minutes: 40
+    outputs:
+      done: ${{ steps.snipe.outputs.done }}
+      status: ${{ steps.snipe.outputs.status }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,18 +74,33 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           # --- optional tuning (not secret, visible in logs) ---
-          OCI_REGION: ${{ vars.OCI_REGION }}
+          OCI_REGION: ${{ vars.OCI_REGION || 'eu-frankfurt-1' }}
           SHAPE: ${{ vars.SHAPE }}
           SHAPE_CONFIGS: ${{ vars.SHAPE_CONFIGS }}
           BOOT_VOLUME_GB: ${{ vars.BOOT_VOLUME_GB }}
           DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
           RUN_MINUTES: ${{ vars.RUN_MINUTES }}
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
+          NOTIFY_ON_DEADLINE: ${{ vars.NOTIFY_ON_DEADLINE }}
         run: python oracle_sniper.py
 
+  disable:
+    # Only after OCI confirmed RUNNING (done=true is never set otherwise).
+    needs: snipe
+    if: needs.snipe.outputs.done == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # only this job may disable the workflow
+    steps:
       - name: Disable this workflow (instance obtained)
-        if: steps.snipe.outputs.done == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow disable oci-sniper.yml --repo "${{ github.repository }}"
+        # github.workflow_ref ends with the real path, e.g. .github/workflows/oci-sniper.yml@refs/heads/main
+        run: |
+          wf="${GITHUB_WORKFLOW_REF%@*}"
+          wf="${wf##*/}"
+          gh workflow disable "$wf" --repo "$GITHUB_REPOSITORY"

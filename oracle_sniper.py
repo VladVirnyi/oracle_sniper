@@ -2,391 +2,786 @@
 OCI Always Free A1 "sniper".
 
 Keeps trying to launch a VM.Standard.A1.Flex instance until Oracle has capacity,
-then emails you the details. Designed to run from GitHub Actions on a cron, but
-works the same on any Linux box.
+rotating through every availability domain (AD) and every configured size.
+Designed to run from GitHub Actions on a schedule; works on any Linux box too.
 
-SAFE FOR PUBLIC REPOS: GitHub Actions logs of a public repo are public, so this
-script never prints OCIDs, IPs, emails or names of your resources. Everything
-it logs goes through redact(), and the sensitive details are sent only by email.
+Safety guarantees:
+  * success is reported ONLY when OCI says the instance is exactly RUNNING;
+  * never launches if an instance with DISPLAY_NAME already exists (in any
+    non-terminated state) - and re-checks after every ambiguous error;
+  * never terminates, never switches region, never creates networking;
+  * nothing identifying is logged: every log line goes through redact().
 
 All configuration comes from environment variables (see README.md).
 """
 
+from __future__ import annotations
+
+import json
 import os
+import random
 import re
 import smtplib
 import sys
 import time
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
 from email.message import EmailMessage
+from typing import Callable, Iterable, Mapping
 
 import oci
 
-IN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
+# Exit codes (also exposed as the `status` GitHub output)
+EXIT_OK = 0          # success, deadline reached, or "nothing to do"
+EXIT_FATAL = 1       # unexpected error
+EXIT_QUOTA = 2       # every configuration blocked by a quota / service limit
+EXIT_CONFIG = 3      # missing/invalid configuration or authentication failure
+
+TRANSITIONAL_STATES = {"PROVISIONING", "STARTING", "CREATING_IMAGE", "MOVING"}
+GONE_STATES = {"TERMINATED", "TERMINATING"}
 
 # --------------------------------------------------------------------------- #
-# Redaction - nothing identifying may reach the (public) log
+# Logging & redaction - nothing identifying may reach the log
 # --------------------------------------------------------------------------- #
 
 _REDACT_PATTERNS = [
+    (re.compile(r"-----BEGIN[\s\S]*?-----END[^-]*-----"), "[private key]"),
     (re.compile(r"ocid1\.[A-Za-z0-9._-]+"), "ocid1.***"),
     (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "x.x.x.x"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "***@***"),
-    (re.compile(r"\b[A-Za-z0-9]{4}:[A-Z]{2}-[A-Z]+-\d-(AD-\d)\b"), r"****:\1"),
+    # AD names look like "AbCd:EU-FRANKFURT-1-AD-1" - the prefix is tenancy specific
+    (re.compile(r"\b[A-Za-z0-9]{4}:([A-Z]{2}-[A-Z]+-\d-AD-\d)\b"), r"****:\1"),
     (re.compile(r"(?:[0-9a-f]{2}:){15}[0-9a-f]{2}", re.I), "**:**"),
-    (re.compile(r"-----BEGIN[\s\S]*?-----END[^-]*-----"), "[private key]"),
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"), "[telegram token]"),
     (re.compile(r"https?://\S+"), "[url]"),  # SDK errors embed OCIDs in URLs
 ]
 
+IN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 
-def redact(text):
+
+def redact(text: object) -> str:
     text = str(text)
     for pattern, repl in _REDACT_PATTERNS:
         text = pattern.sub(repl, text)
     return text
 
 
-def mask(value):
-    """Ask GitHub to mask a value we discovered at runtime (belt and braces)."""
+def mask(value: str | None) -> None:
+    """Ask GitHub to mask a value discovered at runtime (belt and braces)."""
     if IN_GITHUB and value:
         print(f"::add-mask::{value}", flush=True)
 
 
-def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {redact(msg)}", flush=True)
+def log(msg: str, level: str = "INFO") -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    print(f"{ts}Z [{level:<5}] {redact(msg)}", flush=True)
 
 
-def fail(msg):
-    log(f"ERROR: {msg}")
-    sys.exit(1)
-
-
-def describe_error(err):
-    """Short, safe description of an OCI ServiceError (its str() leaks OCIDs)."""
-    return redact(f"HTTP {err.status} {err.code}: {err.message}")
+def ad_label(ad: str) -> str:
+    """'AbCd:EU-FRANKFURT-1-AD-2' -> 'AD-2' (safe to log)."""
+    m = re.search(r"AD-\d+$", ad)
+    return m.group(0) if m else "AD-?"
 
 
 # --------------------------------------------------------------------------- #
-# Config
+# Configuration
 # --------------------------------------------------------------------------- #
 
 
-def env(name, default=None, required=False):
-    value = os.environ.get(name, "").strip()
-    if not value:
-        if required:
-            fail(f"Missing required setting: {name}")
-        return default
-    return value
+class ConfigError(Exception):
+    """Missing or invalid configuration - never worth retrying."""
 
 
-def parse_shapes(raw):
-    """'2:12,1:6' -> [(2.0, 12.0), (1.0, 6.0)]"""
-    shapes = []
-    try:
-        for part in raw.split(","):
-            if part.strip():
-                ocpus, mem = part.strip().split(":")
-                shapes.append((float(ocpus), float(mem)))
-    except ValueError:
-        fail("SHAPE_CONFIGS must look like '2:12,1:6'")
+@dataclass(frozen=True)
+class ShapeConfig:
+    ocpus: float
+    memory_gb: float
+
+    def __str__(self) -> str:
+        return f"{self.ocpus:g} OCPU/{self.memory_gb:g} GB"
+
+
+@dataclass
+class Config:
+    user: str
+    tenancy: str
+    fingerprint: str
+    private_key: str
+    ssh_public_key: str
+    region: str = "eu-frankfurt-1"
+    key_passphrase: str | None = None
+    compartment: str = ""
+    subnet_id: str | None = None
+    image_id: str | None = None
+    availability_domain: str | None = None
+    shape: str = "VM.Standard.A1.Flex"
+    shape_configs: list[ShapeConfig] = field(
+        default_factory=lambda: [ShapeConfig(2, 12), ShapeConfig(1, 6)])
+    boot_volume_gb: int = 100
+    display_name: str = "free-arm-server"
+    os_name: str = "Canonical Ubuntu"
+    os_version: str = "24.04"
+    run_minutes: float = 25
+    retry_interval: float = 60
+    capacity_pause: float = 5
+    running_timeout: float = 600
+    free_max_ocpus: float = 2
+    free_max_memory_gb: float = 12
+    allow_non_free: bool = False
+    notify_on_deadline: bool = False
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 465
+    smtp_user: str | None = None
+    smtp_pass: str | None = None
+    email_to: str | None = None
+    telegram_token: str | None = None
+    telegram_chat_id: str | None = None
+
+    @property
+    def is_flex(self) -> bool:
+        return self.shape.endswith(".Flex")
+
+    @property
+    def is_arm(self) -> bool:
+        return ".A1." in self.shape or ".A2." in self.shape or ".A4." in self.shape
+
+    def oci_config(self) -> dict:
+        cfg = {"user": self.user, "tenancy": self.tenancy, "fingerprint": self.fingerprint,
+               "key_content": self.private_key, "region": self.region}
+        if self.key_passphrase:
+            cfg["pass_phrase"] = self.key_passphrase
+        return cfg
+
+
+REQUIRED = ["OCI_USER_OCID", "OCI_TENANCY_OCID", "OCI_FINGERPRINT", "OCI_PRIVATE_KEY",
+            "SSH_PUBLIC_KEY"]
+
+
+def parse_shapes(raw: str) -> list[ShapeConfig]:
+    """'2:12,1:6' -> [ShapeConfig(2, 12), ShapeConfig(1, 6)]"""
+    shapes: list[ShapeConfig] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ocpus, mem = part.split(":")
+            shapes.append(ShapeConfig(float(ocpus), float(mem)))
+        except ValueError:
+            raise ConfigError("SHAPE_CONFIGS must look like '2:12,1:6'") from None
     if not shapes:
-        fail("SHAPE_CONFIGS is empty")
+        raise ConfigError("SHAPE_CONFIGS is empty")
     return shapes
 
 
-TENANCY = env("OCI_TENANCY_OCID", required=True)
-OCI_CONFIG = {
-    "user": env("OCI_USER_OCID", required=True),
-    "tenancy": TENANCY,
-    "fingerprint": env("OCI_FINGERPRINT", required=True),
-    "key_content": env("OCI_PRIVATE_KEY", required=True),
-    "region": env("OCI_REGION", "ap-mumbai-1"),
-}
-if env("OCI_KEY_PASSPHRASE"):
-    OCI_CONFIG["pass_phrase"] = env("OCI_KEY_PASSPHRASE")
+def validate_shapes(cfg: Config) -> None:
+    if not cfg.is_flex:
+        return
+    for sc in cfg.shape_configs:
+        if sc.ocpus < 1 or sc.ocpus != int(sc.ocpus):
+            raise ConfigError(f"Invalid size {sc}: OCPUs must be a whole number >= 1")
+        # A1.Flex: 1..64 GB of memory per OCPU (OCI docs, "Flexible Shapes")
+        per = sc.memory_gb / sc.ocpus
+        if cfg.shape == "VM.Standard.A1.Flex" and not 1 <= per <= 64:
+            raise ConfigError(f"Invalid size {sc}: A1.Flex needs 1-64 GB per OCPU")
+        if not cfg.allow_non_free and (sc.ocpus > cfg.free_max_ocpus
+                                       or sc.memory_gb > cfg.free_max_memory_gb):
+            raise ConfigError(
+                f"Size {sc} exceeds the Always Free limit configured as "
+                f"{cfg.free_max_ocpus:g} OCPU/{cfg.free_max_memory_gb:g} GB. "
+                "Fix SHAPE_CONFIGS or set ALLOW_NON_FREE=true if you really want it.")
 
-COMPARTMENT = env("OCI_COMPARTMENT_OCID", TENANCY)
-SSH_PUBLIC_KEY = env("SSH_PUBLIC_KEY", required=True)
-if "PRIVATE KEY" in SSH_PUBLIC_KEY or not SSH_PUBLIC_KEY.startswith(("ssh-", "ecdsa-")):
-    fail("SSH_PUBLIC_KEY must be the contents of your .pub file (starts with 'ssh-rsa'). "
-         "It looks like a private key was pasted - never use the private key here.")
 
-SUBNET_OCID = env("OCI_SUBNET_OCID")                  # auto-detected if empty
-IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
-AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
+def _truthy(v: str | None) -> bool:
+    return (v or "").strip().lower() in ("1", "true", "yes", "on")
 
-SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
-# Tried in order on every attempt: biggest free size first, then smaller ones.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
-# Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
-IS_FLEX = SHAPE.endswith(".Flex")
-if not IS_FLEX:
-    SHAPE_CONFIGS = [(0, 0)]
-BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
-DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
-OS_NAME = env("OS_NAME", "Canonical Ubuntu")
-OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
-RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
+def load_config(environ: Mapping[str, str] | None = None) -> Config:
+    environ = os.environ if environ is None else environ
 
-SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = int(env("SMTP_PORT", "465"))
-SMTP_USER = env("SMTP_USER")
-SMTP_PASS = env("SMTP_PASS")
-EMAIL_TO = env("EMAIL_TO", SMTP_USER)
+    def get(name: str, default: str | None = None) -> str | None:
+        value = (environ.get(name) or "").strip()
+        return value or default
 
-NO_RETRY = oci.retry.NoneRetryStrategy()
+    missing = [n for n in REQUIRED if not get(n)]
+    if missing:
+        raise ConfigError(f"Missing required setting(s): {', '.join(missing)}")
+
+    ssh = get("SSH_PUBLIC_KEY") or ""
+    if "PRIVATE KEY" in ssh or not ssh.startswith(("ssh-", "ecdsa-", "sk-")):
+        raise ConfigError("SSH_PUBLIC_KEY must be the contents of your .pub file "
+                          "(starts with 'ssh-'). Never paste a private key there.")
+
+    def num(name: str, default: str, kind: Callable = float):
+        raw = get(name, default)
+        try:
+            value = kind(raw)
+        except (TypeError, ValueError):
+            raise ConfigError(f"{name} must be a number") from None
+        if value <= 0:
+            raise ConfigError(f"{name} must be > 0")
+        return value
+
+    tenancy = get("OCI_TENANCY_OCID") or ""
+    cfg = Config(
+        user=get("OCI_USER_OCID") or "",
+        tenancy=tenancy,
+        fingerprint=get("OCI_FINGERPRINT") or "",
+        private_key=(get("OCI_PRIVATE_KEY") or "").replace("\\n", "\n"),
+        ssh_public_key=ssh,
+        region=get("OCI_REGION", "eu-frankfurt-1") or "eu-frankfurt-1",
+        key_passphrase=get("OCI_KEY_PASSPHRASE"),
+        compartment=get("OCI_COMPARTMENT_OCID", tenancy) or tenancy,
+        subnet_id=get("OCI_SUBNET_OCID"),
+        image_id=get("OCI_IMAGE_OCID"),
+        availability_domain=get("OCI_AVAILABILITY_DOMAIN"),
+        shape=get("SHAPE", "VM.Standard.A1.Flex") or "VM.Standard.A1.Flex",
+        shape_configs=parse_shapes(get("SHAPE_CONFIGS", "2:12,1:6") or ""),
+        boot_volume_gb=num("BOOT_VOLUME_GB", "100", int),
+        display_name=get("DISPLAY_NAME", "free-arm-server") or "free-arm-server",
+        os_name=get("OS_NAME", "Canonical Ubuntu") or "Canonical Ubuntu",
+        os_version=get("OS_VERSION", "24.04") or "24.04",
+        run_minutes=num("RUN_MINUTES", "25"),
+        retry_interval=num("RETRY_INTERVAL_SECONDS", "60"),
+        capacity_pause=num("CAPACITY_PAUSE_SECONDS", "5"),
+        running_timeout=num("RUNNING_TIMEOUT_SECONDS", "600"),
+        free_max_ocpus=num("FREE_MAX_OCPUS", "2"),
+        free_max_memory_gb=num("FREE_MAX_MEMORY_GB", "12"),
+        allow_non_free=_truthy(get("ALLOW_NON_FREE")),
+        notify_on_deadline=_truthy(get("NOTIFY_ON_DEADLINE")),
+        smtp_host=get("SMTP_HOST", "smtp.gmail.com") or "smtp.gmail.com",
+        smtp_port=num("SMTP_PORT", "465", int),
+        smtp_user=get("SMTP_USER"),
+        smtp_pass=get("SMTP_PASS"),
+        email_to=get("EMAIL_TO", get("SMTP_USER")),
+        telegram_token=get("TELEGRAM_BOT_TOKEN"),
+        telegram_chat_id=get("TELEGRAM_CHAT_ID"),
+    )
+    if cfg.boot_volume_gb < 50:
+        raise ConfigError("BOOT_VOLUME_GB must be >= 50 (OCI minimum)")
+    if not cfg.is_flex:
+        cfg.shape_configs = [ShapeConfig(0, 0)]  # fixed shapes take no size
+    validate_shapes(cfg)
+    return cfg
+
 
 # --------------------------------------------------------------------------- #
-# Helpers
+# Error classification
+# --------------------------------------------------------------------------- #
+
+CAPACITY, RATE_LIMIT, QUOTA, AUTH, TRANSIENT, FATAL = (
+    "capacity", "rate_limit", "quota", "auth", "transient", "fatal")
+
+
+def classify(err: BaseException) -> str:
+    if isinstance(err, oci.exceptions.ServiceError):
+        status = err.status or 0
+        text = f"{err.code} {err.message}".lower()
+        if status == 429 or err.code == "TooManyRequests":
+            return RATE_LIMIT
+        if "capacity" in text:  # "Out of host capacity." (500 InternalError)
+            return CAPACITY
+        if err.code in ("LimitExceeded", "QuotaExceeded") or "service limit" in text \
+                or "quota" in text or "limitexceeded" in text:
+            return QUOTA
+        if status == 401 or (status == 404 and err.code == "NotAuthorizedOrNotFound"):
+            return AUTH
+        if status in (409,) or status >= 500 or status == 0:
+            return TRANSIENT
+        return FATAL
+    if isinstance(err, (oci.exceptions.InvalidConfig, oci.exceptions.InvalidPrivateKey,
+                        oci.exceptions.MissingPrivateKeyPassphrase, ConfigError)):
+        return AUTH
+    if isinstance(err, (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout,
+                        ConnectionError, TimeoutError)):
+        return TRANSIENT
+    return FATAL
+
+
+def describe_error(err: BaseException) -> str:
+    """Short, safe description (ServiceError.__str__ leaks OCIDs)."""
+    if isinstance(err, oci.exceptions.ServiceError):
+        return redact(f"HTTP {err.status} {err.code}: {err.message}")
+    return redact(f"{type(err).__name__}: {err}")
+
+
+class Backoff:
+    """Exponential backoff with full jitter for 429s; reset on any other answer."""
+
+    def __init__(self, base: float, cap: float = 300, rng: random.Random | None = None):
+        self.base, self.cap, self.failures = base, cap, 0
+        self.rng = rng or random.Random()
+
+    def next_delay(self) -> float:
+        self.failures += 1
+        ceiling = min(self.cap, self.base * 2 ** (self.failures - 1))
+        return ceiling / 2 + self.rng.uniform(0, ceiling / 2)
+
+    def reset(self) -> None:
+        self.failures = 0
+
+
+def jitter(seconds: float, rng: random.Random, spread: float = 0.2) -> float:
+    return max(0.0, seconds * (1 + rng.uniform(-spread, spread)))
+
+
+# --------------------------------------------------------------------------- #
+# Notifications
 # --------------------------------------------------------------------------- #
 
 
-def set_github_output(key, value):
-    path = os.environ.get("GITHUB_OUTPUT")
+class Notifier:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def send(self, subject: str, body: str) -> None:
+        self._email(subject, body)
+        self._telegram(f"{subject}\n\n{body}")
+
+    def _email(self, subject: str, body: str) -> None:
+        c = self.cfg
+        if not (c.smtp_user and c.smtp_pass and c.email_to):
+            return
+        msg = EmailMessage()
+        msg["Subject"], msg["From"], msg["To"] = subject, c.smtp_user, c.email_to
+        msg.set_content(body)
+        try:
+            if c.smtp_port == 465:
+                with smtplib.SMTP_SSL(c.smtp_host, c.smtp_port, timeout=30) as s:
+                    s.login(c.smtp_user, c.smtp_pass)
+                    s.send_message(msg)
+            else:
+                with smtplib.SMTP(c.smtp_host, c.smtp_port, timeout=30) as s:
+                    s.starttls()
+                    s.login(c.smtp_user, c.smtp_pass)
+                    s.send_message(msg)
+            log("Email notification sent.")
+        except Exception as exc:  # never let a notification failure hide a result
+            log(f"Email failed: {type(exc).__name__}", "WARN")
+
+    def _telegram(self, text: str) -> None:
+        c = self.cfg
+        if not (c.telegram_token and c.telegram_chat_id):
+            return
+        data = urllib.parse.urlencode({"chat_id": c.telegram_chat_id,
+                                       "text": text[:4000]}).encode()
+        url = f"https://api.telegram.org/bot{c.telegram_token}/sendMessage"
+        try:
+            with urllib.request.urlopen(url, data=data, timeout=20) as resp:
+                ok = json.loads(resp.read().decode()).get("ok")
+            log("Telegram notification sent." if ok else "Telegram refused the message.")
+        except Exception as exc:
+            log(f"Telegram failed: {type(exc).__name__}", "WARN")  # no URL: it holds the token
+
+
+# --------------------------------------------------------------------------- #
+# GitHub Actions integration
+# --------------------------------------------------------------------------- #
+
+
+def set_github_output(key: str, value: str, path: str | None = None) -> None:
+    path = path or os.environ.get("GITHUB_OUTPUT")
     if path:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(f"{key}={value}\n")
 
 
-def send_email(subject, body):
-    if not (SMTP_USER and SMTP_PASS and EMAIL_TO):
-        log("Email not configured (SMTP_USER / SMTP_PASS / EMAIL_TO) - skipping email.")
-        return
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = SMTP_USER
-    msg["To"] = EMAIL_TO
-    msg.set_content(body)
-    try:
-        if SMTP_PORT == 465:
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as s:
-                s.login(SMTP_USER, SMTP_PASS)
-                s.send_message(msg)
-        else:
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
-                s.starttls()
-                s.login(SMTP_USER, SMTP_PASS)
-                s.send_message(msg)
-        log("Email sent.")
-    except Exception as exc:  # never let email failure hide a created instance
-        log(f"Email failed: {type(exc).__name__}: {exc}")
-
-
-def is_capacity_error(err):
-    return "capacity" in f"{err.code} {err.message}".lower()
-
-
-def find_existing_instance(compute):
-    instances = oci.pagination.list_call_get_all_results(
-        compute.list_instances, compartment_id=COMPARTMENT, display_name=DISPLAY_NAME
-    ).data
-    for inst in instances:
-        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-            return inst
-    return None
-
-
-def pick_availability_domain(identity):
-    if AVAILABILITY_DOMAIN:
-        return AVAILABILITY_DOMAIN
-    ads = identity.list_availability_domains(compartment_id=TENANCY).data
-    if not ads:
-        fail("No availability domains found - check region / credentials.")
-    mask(ads[0].name)
-    return ads[0].name
-
-
-def pick_subnet(network):
-    if SUBNET_OCID:
-        return SUBNET_OCID
-    subnets = oci.pagination.list_call_get_all_results(
-        network.list_subnets, compartment_id=COMPARTMENT, lifecycle_state="AVAILABLE"
-    ).data
-    public = [s for s in subnets if not s.prohibit_public_ip_on_vnic]
-    # A public subnet is only reachable if its route table points at an internet gateway.
-    usable = [s for s in public if has_internet_route(network, s.route_table_id)]
-    if not usable:
-        fail("No public subnet with an internet gateway found. In the OCI console: "
-             "Networking > Virtual Cloud Networks > Start VCN Wizard > "
-             "'Create VCN with Internet Connectivity'.")
-    log(f"Internet-connected public subnet found ({len(usable)} available, using the first).")
-    return usable[0].id
-
-
-def has_internet_route(network, route_table_id):
-    try:
-        rules = network.get_route_table(route_table_id).data.route_rules or []
-    except oci.exceptions.ServiceError:
-        return False
-    return any(r.network_entity_id and r.network_entity_id.startswith("ocid1.internetgateway")
-               and r.destination == "0.0.0.0/0" for r in rules)
-
-
-def pick_image(compute):
-    if IMAGE_OCID:
-        return IMAGE_OCID
-    images = compute.list_images(
-        compartment_id=COMPARTMENT,
-        operating_system=OS_NAME,
-        operating_system_version=OS_VERSION,
-        shape=SHAPE,
-        sort_by="TIMECREATED",
-        sort_order="DESC",
-    ).data
-    preferred = [i for i in images if "minimal" not in i.display_name.lower()
-                 and "gpu" not in i.display_name.lower()]
-    chosen = (preferred or images or [None])[0]
-    if chosen is None:
-        fail(f"No image found for {OS_NAME} {OS_VERSION} on {SHAPE}. Set OCI_IMAGE_OCID.")
-    log(f"Using image: {chosen.display_name}")  # public Oracle image name, not secret
-    return chosen.id
-
-
-def public_ip_of(compute, network, instance_id):
-    atts = compute.list_vnic_attachments(
-        compartment_id=COMPARTMENT, instance_id=instance_id
-    ).data
-    for att in atts:
-        if att.lifecycle_state == "ATTACHED":
-            vnic = network.get_vnic(att.vnic_id).data
-            if vnic.public_ip:
-                return vnic.public_ip
-    return None
-
-
-def wait_until_running(compute, instance_id, timeout=600):
-    end = time.time() + timeout
-    state = None
-    while time.time() < end:
-        state = compute.get_instance(instance_id).data.lifecycle_state
-        if state in ("RUNNING", "TERMINATED", "TERMINATING"):
-            return state
-        time.sleep(10)
-    return state
-
-
 # --------------------------------------------------------------------------- #
-# Main
+# The sniper
 # --------------------------------------------------------------------------- #
 
 
-def run():
-    identity = oci.identity.IdentityClient(OCI_CONFIG)
-    compute = oci.core.ComputeClient(OCI_CONFIG)
-    network = oci.core.VirtualNetworkClient(OCI_CONFIG)
+@dataclass
+class Result:
+    status: str          # success | exists | pending | deadline | quota | config | fatal
+    exit_code: int
+    done: bool = False   # True ONLY when an instance is confirmed RUNNING
+    details: dict = field(default_factory=dict)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
-        return
 
-    ad = pick_availability_domain(identity)
-    subnet_id = pick_subnet(network)
-    image_id = pick_image(compute)
-    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+class Sniper:
+    def __init__(self, cfg: Config, compute, network, identity,
+                 notifier: Notifier | None = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep,
+                 rng: random.Random | None = None):
+        self.cfg, self.compute, self.network, self.identity = cfg, compute, network, identity
+        self.notifier = notifier or Notifier(cfg)
+        self.clock, self._sleep = clock, sleep
+        self.rng = rng or random.Random()
+        self.backoff = Backoff(cfg.retry_interval, rng=self.rng)
+        self.deadline = clock() + cfg.run_minutes * 60
 
-    deadline = time.time() + RUN_MINUTES * 60
-    attempt = 0
-    while True:
-        attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
+    # -- small helpers ------------------------------------------------------ #
 
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
+    def sleep(self, seconds: float) -> None:
+        seconds = max(0.0, min(seconds, self.deadline - self.clock()))
+        if seconds:
+            self._sleep(seconds)
+
+    def time_left(self) -> float:
+        return self.deadline - self.clock()
+
+    def read_call(self, fn: Callable, *args, attempts: int = 4, **kwargs):
+        """Read-only API call with our own retry for 429 / transient errors."""
+        for i in range(attempts):
             try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
-                        )
-                        set_github_output("done", "true")
-                        return
-                    continue
-                raise
+                result = fn(*args, **kwargs)
+                self.backoff.reset()
+                return result
+            except Exception as err:
+                kind = classify(err)
+                if kind not in (RATE_LIMIT, TRANSIENT) or i == attempts - 1:
+                    raise
+                delay = self.backoff.next_delay() if kind == RATE_LIMIT else jitter(5, self.rng)
+                log(f"{kind} on read ({describe_error(err)}), retrying in {delay:.0f}s", "WARN")
+                self._sleep(delay)
+        raise AssertionError("unreachable")
 
-            mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
+    def list_all(self, fn: Callable, **kwargs) -> list:
+        """Follow pagination ourselves: oci.pagination helpers add hidden SDK retries."""
+        items: list = []
+        page = None
+        while True:
+            extra = {"page": page} if page else {}
+            response = self.read_call(fn, **kwargs, **extra)
+            items.extend(response.data)
+            if not getattr(response, "has_next_page", False):
+                return items
+            page = response.next_page
 
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
+    # -- discovery ---------------------------------------------------------- #
+
+    def availability_domains(self) -> list[str]:
+        if self.cfg.availability_domain:
+            mask(self.cfg.availability_domain)
+            log(f"Using configured availability domain {ad_label(self.cfg.availability_domain)}")
+            return [self.cfg.availability_domain]
+        ads = [a.name for a in self.read_call(
+            self.identity.list_availability_domains, compartment_id=self.cfg.tenancy).data]
+        if not ads:
+            raise ConfigError("No availability domains found - check region / credentials.")
+        for a in ads:
+            mask(a)
+        # Drop ADs that do not offer the shape at all (cheap: once per run).
+        offered = []
+        for a in ads:
+            try:
+                shapes = self.list_all(self.compute.list_shapes,
+                                       compartment_id=self.cfg.compartment,
+                                       availability_domain=a)
+                if any(s.shape == self.cfg.shape for s in shapes):
+                    offered.append(a)
+                else:
+                    log(f"{ad_label(a)} does not offer {self.cfg.shape}; skipping it")
+            except Exception as err:  # unsure -> keep trying that AD
+                log(f"Could not list shapes in {ad_label(a)} ({describe_error(err)}); keeping it",
+                    "WARN")
+                offered.append(a)
+        if not offered:
+            raise ConfigError(f"No availability domain in {self.cfg.region} offers {self.cfg.shape}")
+        log(f"Availability domains to rotate: {', '.join(ad_label(a) for a in offered)}")
+        return offered
+
+    def subnet_for(self, subnets: list, ad: str):
+        """Regional subnets fit every AD; AD-specific subnets only their own AD."""
+        for s in subnets:
+            if not getattr(s, "availability_domain", None) or s.availability_domain == ad:
+                return s.id
+        return None
+
+    def usable_subnets(self) -> list:
+        if self.cfg.subnet_id:
+            sub = self.read_call(self.network.get_subnet, self.cfg.subnet_id).data
+            if sub.prohibit_public_ip_on_vnic:
+                raise ConfigError("OCI_SUBNET_OCID is a private subnet; a public IP cannot be "
+                                  "assigned. Use a public subnet.")
+            if not self.has_internet_route(sub.route_table_id):
+                log("Configured subnet has no 0.0.0.0/0 route to an internet gateway - "
+                    "the instance may be unreachable.", "WARN")
+            return [sub]
+        subnets = self.list_all(self.network.list_subnets, compartment_id=self.cfg.compartment,
+                                lifecycle_state="AVAILABLE")
+        usable = [s for s in subnets if not s.prohibit_public_ip_on_vnic
+                  and self.has_internet_route(s.route_table_id)]
+        if not usable:
+            raise ConfigError("No public subnet with an internet gateway found. In the OCI "
+                              "console: Networking > Virtual Cloud Networks > Start VCN Wizard "
+                              "> 'Create VCN with Internet Connectivity'.")
+        # Regional subnets first: they work in every AD.
+        usable.sort(key=lambda s: bool(getattr(s, "availability_domain", None)))
+        log(f"Found {len(usable)} internet-connected public subnet(s).")
+        return usable
+
+    def has_internet_route(self, route_table_id: str) -> bool:
+        try:
+            rules = self.read_call(self.network.get_route_table,
+                                   route_table_id).data.route_rules or []
+        except oci.exceptions.ServiceError:
+            return False
+        return any((r.network_entity_id or "").startswith("ocid1.internetgateway")
+                   and r.destination == "0.0.0.0/0" for r in rules)
+
+    def pick_image(self) -> str:
+        if self.cfg.image_id:
+            return self.cfg.image_id
+        images = self.list_all(
+            self.compute.list_images, compartment_id=self.cfg.compartment,
+            operating_system=self.cfg.os_name, operating_system_version=self.cfg.os_version, shape=self.cfg.shape,
+            lifecycle_state="AVAILABLE", sort_by="TIMECREATED", sort_order="DESC")
+        return choose_image(images, self.cfg).id
+
+    # -- instance lifecycle ------------------------------------------------- #
+
+    def existing_instance(self):
+        instances = self.list_all(self.compute.list_instances, compartment_id=self.cfg.compartment,
+                                  display_name=self.cfg.display_name)
+        alive = [i for i in instances if i.lifecycle_state not in GONE_STATES]
+        return alive[0] if alive else None
+
+    def wait_until_running(self, instance_id: str, timeout: float | None = None) -> str | None:
+        """Poll until RUNNING / gone / timeout. Returns the last seen state."""
+        end = self.clock() + (timeout if timeout is not None else self.cfg.running_timeout)
+        state = None
+        while True:
+            try:
+                state = self.read_call(self.compute.get_instance, instance_id).data.lifecycle_state
+            except Exception as err:
+                log(f"Could not read instance state: {describe_error(err)}", "WARN")
+            if state == "RUNNING" or state in GONE_STATES:
+                return state
+            if self.clock() >= end:
+                return state
+            log(f"Instance state: {state}; waiting...")
+            self._sleep(10)
+
+    def public_ip(self, instance_id: str) -> str | None:
+        atts = self.list_all(self.compute.list_vnic_attachments,
+                             compartment_id=self.cfg.compartment, instance_id=instance_id)
+        for att in atts:
+            if att.lifecycle_state == "ATTACHED":
+                vnic = self.read_call(self.network.get_vnic, att.vnic_id).data
+                if vnic.public_ip:
+                    return vnic.public_ip
+        return None
+
+    def handle_existing(self, inst) -> Result:
+        mask(inst.id)
+        state = inst.lifecycle_state
+        log(f"An instance named DISPLAY_NAME already exists (state {state}); not launching.")
+        if state in TRANSITIONAL_STATES:
+            state = self.wait_until_running(inst.id, min(self.cfg.running_timeout,
+                                                         max(self.time_left(), 60)))
+        if state == "RUNNING":
+            return self.success(inst, state, sc=None, notify=False)
+        if state in GONE_STATES:
+            return Result("pending", EXIT_OK, details={"state": state})
+        log(f"Existing instance is {state}; leaving it alone. Next run will check again.")
+        return Result("exists" if state not in TRANSITIONAL_STATES else "pending", EXIT_OK,
+                      details={"state": state})
+
+    def success(self, inst, state: str, sc: ShapeConfig | None, notify: bool = True) -> Result:
+        ip = self.public_ip(inst.id)
+        mask(ip)
+        shape_cfg = getattr(inst, "shape_config", None)
+        ocpus = sc.ocpus if sc else getattr(shape_cfg, "ocpus", None)
+        mem = sc.memory_gb if sc else getattr(shape_cfg, "memory_in_gbs", None)
+        details = {"name": self.cfg.display_name, "region": self.cfg.region,
+                   "availability_domain": inst.availability_domain, "shape": self.cfg.shape,
+                   "ocpus": ocpus, "memory_gb": mem, "public_ip": ip, "ocid": inst.id,
+                   "state": state}
+        log(f"SUCCESS: instance is RUNNING in {ad_label(inst.availability_domain or '')} "
+            f"({ocpus} OCPU / {mem} GB). Details sent via notifications only.")
+        if notify:
+            ip_text = ip or "(not assigned - check the console)"
+            self.notifier.send(
                 "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
-            return
+                f"Your Oracle Cloud instance is RUNNING.\n\n"
+                f"Name:      {details['name']}\nRegion:    {details['region']}\n"
+                f"AD:        {details['availability_domain']}\nShape:     {details['shape']}\n"
+                f"OCPUs:     {ocpus}\nRAM:       {mem} GB\nPublic IP: {ip_text}\n"
+                f"OCID:      {inst.id}\n\nConnect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+                f"\nThe GitHub workflow will now disable itself.\n")
+        return Result("success", EXIT_OK, done=True, details=details)
 
-        if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-            return
-        time.sleep(wait)
+    # -- launching ---------------------------------------------------------- #
+
+    def launch_details(self, ad: str, sc: ShapeConfig, subnet_id: str, image_id: str):
+        m = oci.core.models
+        return m.LaunchInstanceDetails(
+            compartment_id=self.cfg.compartment,
+            availability_domain=ad,
+            display_name=self.cfg.display_name,
+            shape=self.cfg.shape,
+            shape_config=m.LaunchInstanceShapeConfigDetails(
+                ocpus=sc.ocpus, memory_in_gbs=sc.memory_gb) if self.cfg.is_flex else None,
+            source_details=m.InstanceSourceViaImageDetails(
+                image_id=image_id, boot_volume_size_in_gbs=self.cfg.boot_volume_gb),
+            create_vnic_details=m.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True),
+            metadata={"ssh_authorized_keys": self.cfg.ssh_public_key},
+        )
+
+    def run(self) -> Result:
+        existing = self.existing_instance()
+        if existing:
+            return self.handle_existing(existing)
+
+        ads = self.availability_domains()
+        subnets = self.usable_subnets()
+        image_id = self.pick_image()
+        plan = [(ad, self.subnet_for(subnets, ad)) for ad in ads]
+        plan = [(ad, sn) for ad, sn in plan if sn]
+        if not plan:
+            raise ConfigError("No subnet usable in any availability domain")
+        sizes = ", ".join(map(str, self.cfg.shape_configs)) if self.cfg.is_flex else "fixed"
+        log(f"Region {self.cfg.region} | {self.cfg.shape} | sizes: {sizes} | "
+            f"{len(plan)} AD(s) | deadline {self.cfg.run_minutes:g} min")
+
+        quota_blocked: set[ShapeConfig] = set()
+        cycle = 0
+        while True:
+            cycle += 1
+            offset = (cycle - 1) % len(plan)
+            rotated = plan[offset:] + plan[:offset]   # start in a different AD each cycle
+            cycle_delay = jitter(self.cfg.retry_interval, self.rng)
+            rate_limited = False
+            for sc in self.cfg.shape_configs:
+                if rate_limited:
+                    break
+                if sc in quota_blocked:
+                    continue
+                for ad, subnet_id in rotated:
+                    if self.time_left() <= 0:
+                        break
+                    label = f"#{cycle} {ad_label(ad)} {sc if self.cfg.is_flex else 'fixed'}"
+                    try:
+                        inst = self.compute.launch_instance(
+                            self.launch_details(ad, sc, subnet_id, image_id),
+                            opc_retry_token=uuid.uuid4().hex).data
+                    except Exception as err:
+                        kind = classify(err)
+                        if kind == CAPACITY:
+                            self.backoff.reset()
+                            log(f"{label}: out of capacity")
+                            self.sleep(jitter(self.cfg.capacity_pause, self.rng))
+                            continue
+                        if kind == RATE_LIMIT:
+                            cycle_delay = self.backoff.next_delay()
+                            rate_limited = True
+                            log(f"{label}: rate limited (429), backing off {cycle_delay:.0f}s",
+                                "WARN")
+                            break
+                        if kind == QUOTA:
+                            self.backoff.reset()
+                            log(f"{label}: quota/service limit - {describe_error(err)}", "WARN")
+                            quota_blocked.add(sc)  # limits are tenancy wide, not per AD
+                            break
+                        if kind == TRANSIENT:
+                            log(f"{label}: transient error {describe_error(err)}", "WARN")
+                            # The launch may have gone through despite the error.
+                            existing = self.existing_instance()
+                            if existing:
+                                return self.handle_existing(existing)
+                            self.sleep(jitter(10, self.rng))
+                            continue
+                        raise
+                    self.backoff.reset()
+                    mask(inst.id)
+                    log(f"{label}: launch accepted! Waiting for RUNNING...")
+                    state = self.wait_until_running(inst.id)
+                    if state == "RUNNING":
+                        return self.success(inst, state, sc)
+                    if state in GONE_STATES:
+                        log(f"Instance went to {state} (capacity reclaimed). Retrying.", "WARN")
+                        continue
+                    # Still provisioning (or unknown): never launch a second one.
+                    log(f"Instance still {state} after timeout - NOT treating as success. "
+                        "The next run will re-check it.", "WARN")
+                    return Result("pending", EXIT_OK, details={"state": state})
+
+            if len(quota_blocked) == len(self.cfg.shape_configs):
+                self.notifier.send(
+                    "OCI sniper: quota / service limit",
+                    "Every configured size was refused with a quota or service-limit error.\n"
+                    "You probably already use your Always Free A1 quota on another instance, "
+                    "or the tenancy limit is lower than SHAPE_CONFIGS.\n")
+                return Result("quota", EXIT_QUOTA)
+            if self.time_left() <= cycle_delay:
+                log(f"Deadline reached after {cycle} cycle(s) without capacity. "
+                    "The next scheduled run will retry.")
+                if self.cfg.notify_on_deadline:
+                    self.notifier.send("OCI sniper: no capacity this run",
+                                       f"{cycle} cycle(s) over {len(plan)} AD(s), no capacity.")
+                return Result("deadline", EXIT_OK)
+            self.sleep(cycle_delay)
+            # Before the next cycle make sure nothing appeared (e.g. a manual launch).
+            existing = self.existing_instance()
+            if existing:
+                return self.handle_existing(existing)
 
 
-def main():
-    # Never let a raw traceback reach the log: OCI errors embed OCIDs and URLs.
+def choose_image(images: Iterable, cfg: Config):
+    """Newest official, non-minimal, non-GPU image of the right architecture."""
+    images = list(images)
+    def ok(i) -> bool:
+        name = (i.display_name or "").lower()
+        if "gpu" in name or "minimal" in name:
+            return False
+        if cfg.is_arm:
+            return "aarch64" in name
+        return "aarch64" not in name
+    chosen = next((i for i in images if ok(i)), None)
+    if chosen is None:
+        raise ConfigError(f"No {'ARM64 ' if cfg.is_arm else ''}image found for "
+                          f"{cfg.os_name} {cfg.os_version} on {cfg.shape}. Set OCI_IMAGE_OCID.")
+    log(f"Using image: {chosen.display_name}")  # public Oracle image name, not secret
+    return chosen
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+
+def make_clients(cfg: Config):
+    oc = cfg.oci_config()
+    oci.config.validate_config(oc)
+    # Disable SDK retries: our own loop decides when and how to retry.
+    kw = {"retry_strategy": oci.retry.NoneRetryStrategy()}
+    return (oci.core.ComputeClient(oc, **kw), oci.core.VirtualNetworkClient(oc, **kw),
+            oci.identity.IdentityClient(oc, **kw))
+
+
+def main(environ: Mapping[str, str] | None = None) -> int:
+    cfg = None
+    notifier = None
     try:
-        run()
-    except oci.exceptions.ServiceError as err:
-        hint = ""
-        if err.status in (401, 404):
-            hint = " (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / OCI_PRIVATE_KEY and policies)"
-        fail(describe_error(err) + hint)
-    except oci.exceptions.InvalidConfig as err:
-        fields = err.args[0] if err.args and isinstance(err.args[0], dict) else {}
-        fail(f"Invalid OCI config, check these secrets: {', '.join(fields) or 'unknown'}")
+        cfg = load_config(environ)
+        notifier = Notifier(cfg)
+        compute, network, identity = make_clients(cfg)
+        result = Sniper(cfg, compute, network, identity, notifier).run()
     except Exception as err:
-        fail(f"{type(err).__name__}: {err}")
+        kind = classify(err)
+        msg = describe_error(err)
+        if kind == AUTH:
+            if isinstance(err, oci.exceptions.ServiceError):
+                msg += (" (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / "
+                        "OCI_PRIVATE_KEY, the region and IAM policies)")
+            result = Result("config", EXIT_CONFIG)
+            subject = "OCI sniper: configuration/authentication error"
+        else:
+            result = Result("fatal", EXIT_FATAL)
+            subject = "OCI sniper: unexpected error"
+        log(msg, "ERROR")
+        if notifier:
+            notifier.send(subject, msg)
+    set_github_output("done", "true" if result.done else "false")
+    set_github_output("status", result.status)
+    log(f"Finished with status={result.status}")
+    return result.exit_code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
