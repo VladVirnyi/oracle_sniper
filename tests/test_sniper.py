@@ -402,3 +402,18 @@ def test_telegram_failure_never_breaks_the_run(capsys):
     b = bot(boom)
     assert b.poll(lambda: "x") == 0 and b.send("hi") is False
     assert "TOKEN" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key,hint", [
+    ("-----BEGIN PUBLIC KEY-----
+abc
+-----END PUBLIC KEY-----", "PUBLIC"),
+    ("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "whole .pem"),
+    ("-----BEGIN ENCRYPTED PRIVATE KEY-----
+x
+-----END ENCRYPTED PRIVATE KEY-----", "PASSPHRASE"),
+])
+def test_private_key_shape_errors(key, hint):
+    with pytest.raises(s.ConfigError) as e:
+        s.load_config({**ENV, "OCI_PRIVATE_KEY": key})
+    assert hint in str(e.value) and "MIIE" not in str(e.value)

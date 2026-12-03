@@ -214,6 +214,16 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("SSH_PUBLIC_KEY must be the contents of your .pub file "
                           "(starts with 'ssh-'). Never paste a private key there.")
 
+    pk = get("OCI_PRIVATE_KEY") or ""
+    if "PUBLIC KEY" in pk:
+        raise ConfigError("OCI_PRIVATE_KEY contains a PUBLIC key. Use the private .pem you "
+                          "downloaded (e.g. *private*.pem / oci_api_key.pem), not *_public.pem.")
+    if "-----BEGIN" not in pk or "-----END" not in pk:
+        raise ConfigError("OCI_PRIVATE_KEY must be the whole .pem file including the "
+                          "-----BEGIN ...----- and -----END ...----- lines.")
+    if "ENCRYPTED" in pk and not get("OCI_KEY_PASSPHRASE"):
+        raise ConfigError("OCI_PRIVATE_KEY is encrypted - set the OCI_KEY_PASSPHRASE secret.")
+
     def num(name: str, default: str, kind: Callable = float):
         raw = get(name, default)
         try:
