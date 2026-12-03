@@ -66,6 +66,7 @@ def make_sniper(env_extra=None, launch_effects=None, instances=None, states=None
     network.get_vnic.return_value = resp(NS(public_ip="1.2.3.4"))
     clock = FakeClock()
     notifier = mock.Mock()
+    notifier.telegram = None
     sn = s.Sniper(cfg, compute, network, identity, notifier, clock=clock, sleep=clock.sleep,
                   rng=random.Random(1))
     return sn, compute, notifier, clock
@@ -321,3 +322,83 @@ def test_redaction():
 def test_log_output_is_redacted(capsys):
     s.log(f"launching in {ENV['OCI_TENANCY_OCID']}")
     assert "bbbb" not in capsys.readouterr().out
+
+
+# Telegram ---------------------------------------------------------------------
+
+class FakeTelegram:
+    def __init__(self, updates=()):
+        self.updates = list(updates)
+        self.sent = []
+        self.calls = []
+
+    def __call__(self, method, params):
+        self.calls.append((method, params))
+        if method == "getUpdates":
+            ups, self.updates = self.updates, []
+            return {"ok": True, "result": ups}
+        if method == "sendMessage":
+            self.sent.append(params)
+            return {"ok": True}
+        raise AssertionError(method)
+
+
+def upd(uid, text, chat=111, date=1000):
+    return {"update_id": uid, "message": {"text": text, "chat": {"id": chat}, "date": date}}
+
+
+def bot(http, chat_id="111"):
+    return s.TelegramBot("123:TOKEN", chat_id, http=http, now=lambda: 1060)
+
+
+def test_status_command_answered_only_for_own_chat():
+    http = FakeTelegram([upd(1, "/status"), upd(2, "/status", chat=999)])
+    b = bot(http)
+    assert b.poll(lambda: "STATUS") == 1
+    assert http.sent == [{"chat_id": "111", "text": "STATUS"}]
+    assert b.offset == 3  # both updates confirmed
+
+
+def test_old_commands_are_ignored():
+    http = FakeTelegram([upd(1, "/status", date=0)])
+    assert bot(http).poll(lambda: "x") == 0 and not http.sent
+
+
+def test_without_chat_id_start_replies_with_chat_id():
+    http = FakeTelegram([upd(1, "/start", chat=4242)])
+    bot(http, chat_id=None).poll(lambda: "x")
+    assert http.sent[0]["chat_id"] == 4242 and "4242" in http.sent[0]["text"]
+
+
+def test_telegram_only_gets_success_notifications():
+    cfg = s.load_config(ENV)
+    http = FakeTelegram()
+    n = s.Notifier(cfg, bot(http))
+    n.send("OCI sniper: quota / service limit", "x")
+    n.send("OCI sniper: unexpected error", "x")
+    assert http.sent == []
+    n.send("OCI instance created", "ip", telegram=True)
+    assert len(http.sent) == 1
+
+
+def test_success_run_sends_telegram_and_status_is_polled_while_waiting():
+    http = FakeTelegram([upd(1, "/status")])
+    sn, compute, _, clock = make_sniper({"RUN_MINUTES": "60"},
+                                        [CAPACITY()] * 6 + [launched()], states=["RUNNING"])
+    sn.notifier = s.Notifier(sn.cfg, bot(http))
+    sn.telegram = sn.notifier.telegram
+    sn.telegram.now = lambda: 1000
+    assert sn.run().done
+    texts = [m["text"] for m in http.sent]
+    assert texts[0].startswith("OCI sniper:")       # /status answered
+    assert "ocid1" not in texts[0] and "Abcd" not in texts[0]
+    assert texts[-1].startswith("OCI instance created")
+    assert len(texts) == 2
+
+
+def test_telegram_failure_never_breaks_the_run(capsys):
+    def boom(method, params):
+        raise OSError("https://api.telegram.org/bot123:TOKEN/x")
+    b = bot(boom)
+    assert b.poll(lambda: "x") == 0 and b.send("hi") is False
+    assert "TOKEN" not in capsys.readouterr().out

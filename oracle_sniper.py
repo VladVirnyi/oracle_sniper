@@ -332,13 +332,102 @@ def jitter(seconds: float, rng: random.Random, spread: float = 0.2) -> float:
 # --------------------------------------------------------------------------- #
 
 
-class Notifier:
-    def __init__(self, cfg: Config):
-        self.cfg = cfg
+class TelegramBot:
+    """Minimal Telegram Bot API client (stdlib only).
 
-    def send(self, subject: str, body: str) -> None:
+    * send(): one message to the configured chat.
+    * poll(): answers /status (and /start, /help) sent by the configured chat.
+      Without TELEGRAM_CHAT_ID it replies to /start with the sender's chat id,
+      so the id never has to appear in the (public) Actions log.
+    """
+
+    MAX_AGE = 15 * 60  # ignore commands older than this (sent while nothing ran)
+
+    def __init__(self, token: str, chat_id: str | None,
+                 http: Callable[[str, dict], dict] | None = None,
+                 now: Callable[[], float] = time.time):
+        self.token, self.chat_id = token, (chat_id or None)
+        self._http = http or self._urllib
+        self.now = now
+        self.offset: int | None = None
+        self.failed = False
+
+    def _urllib(self, method: str, params: dict) -> dict:
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        data = urllib.parse.urlencode(
+            {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in params.items()}
+        ).encode()
+        with urllib.request.urlopen(url, data=data, timeout=20) as resp:
+            return json.loads(resp.read().decode())
+
+    def call(self, method: str, **params) -> dict | None:
+        try:
+            result = self._http(method, params)
+            self.failed = False
+            return result
+        except Exception as exc:  # never log the URL: it contains the token
+            if not self.failed:
+                log(f"Telegram {method} failed: {type(exc).__name__}", "WARN")
+            self.failed = True
+            return None
+
+    def send(self, text: str, chat_id: str | int | None = None) -> bool:
+        target = chat_id if chat_id is not None else self.chat_id
+        if target is None:
+            log("TELEGRAM_CHAT_ID not set - send /start to the bot to get it.", "WARN")
+            return False
+        res = self.call("sendMessage", chat_id=target, text=text[:4000])
+        return bool(res and res.get("ok"))
+
+    def poll(self, status_text: Callable[[], str]) -> int:
+        """Answer pending commands. Returns how many commands were answered."""
+        params: dict = {"timeout": 0, "allowed_updates": ["message"]}
+        if self.offset is not None:
+            params["offset"] = self.offset
+        res = self.call("getUpdates", **params)
+        if not res or not res.get("ok"):
+            return 0
+        answered = 0
+        for upd in res.get("result", []):
+            self.offset = upd["update_id"] + 1  # confirms it server-side
+            msg = upd.get("message") or {}
+            text = (msg.get("text") or "").strip().split("@")[0].split(" ")[0].lower()
+            chat = (msg.get("chat") or {}).get("id")
+            if chat is None or not text.startswith("/"):
+                continue
+            if self.now() - msg.get("date", 0) > self.MAX_AGE:
+                continue
+            if self.chat_id is None:
+                if text in ("/start", "/status", "/help"):
+                    self.send(f"Your chat id is {chat}.\nAdd it as the GitHub secret "
+                              "TELEGRAM_CHAT_ID to enable notifications and /status.", chat)
+                    answered += 1
+                continue
+            if str(chat) != str(self.chat_id):
+                continue  # strangers get no answer at all
+            if text == "/status":
+                self.send(status_text())
+            elif text in ("/start", "/help"):
+                self.send("OCI sniper bot.\n/status - what the sniper is doing right now.\n"
+                          "You will also get a message when the VPS is RUNNING.")
+            else:
+                continue
+            answered += 1
+        return answered
+
+
+class Notifier:
+    """Email for every event; Telegram only for events sent with telegram=True."""
+
+    def __init__(self, cfg: Config, telegram: TelegramBot | None = None):
+        self.cfg = cfg
+        self.telegram = telegram
+
+    def send(self, subject: str, body: str, telegram: bool = False) -> None:
         self._email(subject, body)
-        self._telegram(f"{subject}\n\n{body}")
+        if telegram and self.telegram:
+            if self.telegram.send(f"{subject}\n\n{body}"):
+                log("Telegram notification sent.")
 
     def _email(self, subject: str, body: str) -> None:
         c = self.cfg
@@ -360,20 +449,6 @@ class Notifier:
             log("Email notification sent.")
         except Exception as exc:  # never let a notification failure hide a result
             log(f"Email failed: {type(exc).__name__}", "WARN")
-
-    def _telegram(self, text: str) -> None:
-        c = self.cfg
-        if not (c.telegram_token and c.telegram_chat_id):
-            return
-        data = urllib.parse.urlencode({"chat_id": c.telegram_chat_id,
-                                       "text": text[:4000]}).encode()
-        url = f"https://api.telegram.org/bot{c.telegram_token}/sendMessage"
-        try:
-            with urllib.request.urlopen(url, data=data, timeout=20) as resp:
-                ok = json.loads(resp.read().decode()).get("ok")
-            log("Telegram notification sent." if ok else "Telegram refused the message.")
-        except Exception as exc:
-            log(f"Telegram failed: {type(exc).__name__}", "WARN")  # no URL: it holds the token
 
 
 # --------------------------------------------------------------------------- #
@@ -413,13 +488,46 @@ class Sniper:
         self.rng = rng or random.Random()
         self.backoff = Backoff(cfg.retry_interval, rng=self.rng)
         self.deadline = clock() + cfg.run_minutes * 60
+        self.telegram = self.notifier.telegram
+        self.last_poll = float("-inf")
+        self.started = time.time()
+        self.phase = "starting"
+        self.cycles = 0
+        self.attempts = 0
+        self.last_result: dict[str, str] = {}
+        self.ad_names: list[str] = []
 
     # -- small helpers ------------------------------------------------------ #
 
     def sleep(self, seconds: float) -> None:
-        seconds = max(0.0, min(seconds, self.deadline - self.clock()))
-        if seconds:
-            self._sleep(seconds)
+        """Sleep until the deadline at most, answering Telegram commands meanwhile."""
+        end = self.clock() + max(0.0, min(seconds, self.deadline - self.clock()))
+        while (remaining := end - self.clock()) > 0:
+            self._sleep(min(remaining, 15) if self.telegram else remaining)
+            self.poll_telegram()
+
+    def poll_telegram(self, force: bool = False) -> None:
+        if not self.telegram or (not force and self.clock() - self.last_poll < 15):
+            return
+        self.last_poll = self.clock()
+        self.telegram.poll(self.status_text)
+
+    def status_text(self) -> str:
+        """Human-readable status for /status - no OCIDs, IPs or AD prefixes."""
+        mins = (time.time() - self.started) / 60
+        lines = [f"OCI sniper: {self.phase}",
+                 f"Region: {self.cfg.region} | {self.cfg.shape}",
+                 f"Sizes: {', '.join(map(str, self.cfg.shape_configs))}",
+                 f"This run: {mins:.0f} min, {self.cycles} cycle(s), {self.attempts} launch "
+                 f"attempt(s), {max(self.time_left(), 0) / 60:.0f} min left"]
+        if self.ad_names:
+            lines.append("ADs: " + ", ".join(self.ad_names))
+        for ad, res in sorted(self.last_result.items()):
+            lines.append(f"  {ad}: {res}")
+        return "\n".join(lines)
+
+    def note(self, ad: str, sc: ShapeConfig, result: str) -> None:
+        self.last_result[ad_label(ad)] = f"{sc} - {result} at {time.strftime('%H:%M', time.gmtime())} UTC"
 
     def time_left(self) -> float:
         return self.deadline - self.clock()
@@ -555,7 +663,9 @@ class Sniper:
             if self.clock() >= end:
                 return state
             log(f"Instance state: {state}; waiting...")
+            self.phase = f"instance {state}, waiting for RUNNING"
             self._sleep(10)
+            self.poll_telegram()
 
     def public_ip(self, instance_id: str) -> str | None:
         atts = self.list_all(self.compute.list_vnic_attachments,
@@ -603,7 +713,7 @@ class Sniper:
                 f"AD:        {details['availability_domain']}\nShape:     {details['shape']}\n"
                 f"OCPUs:     {ocpus}\nRAM:       {mem} GB\nPublic IP: {ip_text}\n"
                 f"OCID:      {inst.id}\n\nConnect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"\nThe GitHub workflow will now disable itself.\n")
+                f"\nThe GitHub workflow will now disable itself.\n", telegram=True)
         return Result("success", EXIT_OK, done=True, details=details)
 
     # -- launching ---------------------------------------------------------- #
@@ -624,11 +734,13 @@ class Sniper:
         )
 
     def run(self) -> Result:
+        self.poll_telegram(force=True)
         existing = self.existing_instance()
         if existing:
             return self.handle_existing(existing)
 
         ads = self.availability_domains()
+        self.ad_names = [ad_label(a) for a in ads]
         subnets = self.usable_subnets()
         image_id = self.pick_image()
         plan = [(ad, self.subnet_for(subnets, ad)) for ad in ads]
@@ -643,6 +755,8 @@ class Sniper:
         cycle = 0
         while True:
             cycle += 1
+            self.cycles = cycle
+            self.phase = "searching for capacity"
             offset = (cycle - 1) % len(plan)
             rotated = plan[offset:] + plan[:offset]   # start in a different AD each cycle
             cycle_delay = jitter(self.cfg.retry_interval, self.rng)
@@ -656,6 +770,7 @@ class Sniper:
                     if self.time_left() <= 0:
                         break
                     label = f"#{cycle} {ad_label(ad)} {sc if self.cfg.is_flex else 'fixed'}"
+                    self.attempts += 1
                     try:
                         inst = self.compute.launch_instance(
                             self.launch_details(ad, sc, subnet_id, image_id),
@@ -665,11 +780,13 @@ class Sniper:
                         if kind == CAPACITY:
                             self.backoff.reset()
                             log(f"{label}: out of capacity")
+                            self.note(ad, sc, "out of capacity")
                             self.sleep(jitter(self.cfg.capacity_pause, self.rng))
                             continue
                         if kind == RATE_LIMIT:
                             cycle_delay = self.backoff.next_delay()
                             rate_limited = True
+                            self.note(ad, sc, "rate limited (429)")
                             log(f"{label}: rate limited (429), backing off {cycle_delay:.0f}s",
                                 "WARN")
                             break
@@ -677,6 +794,7 @@ class Sniper:
                             self.backoff.reset()
                             log(f"{label}: quota/service limit - {describe_error(err)}", "WARN")
                             quota_blocked.add(sc)  # limits are tenancy wide, not per AD
+                            self.note(ad, sc, "quota / service limit")
                             break
                         if kind == TRANSIENT:
                             log(f"{label}: transient error {describe_error(err)}", "WARN")
@@ -690,6 +808,7 @@ class Sniper:
                     self.backoff.reset()
                     mask(inst.id)
                     log(f"{label}: launch accepted! Waiting for RUNNING...")
+                    self.note(ad, sc, "launch accepted")
                     state = self.wait_until_running(inst.id)
                     if state == "RUNNING":
                         return self.success(inst, state, sc)
@@ -759,7 +878,8 @@ def main(environ: Mapping[str, str] | None = None) -> int:
     notifier = None
     try:
         cfg = load_config(environ)
-        notifier = Notifier(cfg)
+        bot = TelegramBot(cfg.telegram_token, cfg.telegram_chat_id) if cfg.telegram_token else None
+        notifier = Notifier(cfg, bot)
         compute, network, identity = make_clients(cfg)
         result = Sniper(cfg, compute, network, identity, notifier).run()
     except Exception as err:

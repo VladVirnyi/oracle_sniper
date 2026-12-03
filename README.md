@@ -37,7 +37,8 @@ oracle_sniper.py
                     -> quota?    block this size for the rest of the run
                     -> transient? re-check for an instance (the launch may have succeeded)
              accepted -> poll lifecycle until RUNNING (only then: public IP, success)
-  Notifier           email (SMTP) + Telegram (optional), never logs credentials
+  Notifier           email (SMTP) for every event; Telegram only for success
+  TelegramBot        answers /status between attempts (stdlib only, no extra dependency)
 .github/workflows/oci-sniper.yml
   test -> snipe -> disable (only if snipe reported done=true, i.e. confirmed RUNNING)
 ```
@@ -108,7 +109,7 @@ Repository → **Settings → Secrets and variables → Actions → Secrets → 
 | `OCI_IMAGE_OCID` | a specific image; empty = newest Ubuntu 24.04 aarch64 | no |
 | `OCI_AVAILABILITY_DOMAIN` | e.g. `XXXX:EU-FRANKFURT-1-AD-2`; empty = rotate through **all** ADs | no |
 | `SMTP_USER`, `SMTP_PASS`, `EMAIL_TO` | email notifications (Gmail: use an app password) | no |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram notifications | no |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram: success message + `/status` command (see Notifications) | no |
 
 ### 6. GitHub Variables (optional, visible in logs)
 Same page → **Variables** tab.
@@ -153,11 +154,28 @@ first checks for an instance named `DISPLAY_NAME`, a queued run can never create
 GitHub disables schedules after 60 days without repository activity; re-enable from Actions.
 
 ### Notifications
-Sent by email (if `SMTP_*` set) and Telegram (if `TELEGRAM_*` set) for: success (name, region,
-AD, shape, OCPUs, RAM, public IP, OCID), quota/service-limit stops, configuration/auth errors,
-unexpected errors, and — only with `NOTIFY_ON_DEADLINE=true` — runs ending without capacity.
-Telegram: create a bot with @BotFather, message it once, and get your chat id from
-`https://api.telegram.org/bot<token>/getUpdates`.
+**Email** (if `SMTP_*` set) is sent for: success (name, region, AD, shape, OCPUs, RAM, public IP,
+OCID), quota/service-limit stops, configuration/auth errors, unexpected errors, and — only with
+`NOTIFY_ON_DEADLINE=true` — runs ending without capacity.
+
+**Telegram** is quiet on purpose: it sends **only the success message** (VPS confirmed `RUNNING`)
+and answers your commands:
+
+| Command | Answer |
+|---|---|
+| `/status` | phase, run time, cycles, launch attempts, minutes left, last result per AD |
+| `/start`, `/help` | short help (or your chat id, if `TELEGRAM_CHAT_ID` is not set yet) |
+
+Commands are read between launch attempts, so the answer arrives within ~15 s while a run is
+active (runs are back-to-back by default). Commands older than 15 minutes are ignored, and
+messages from any chat other than `TELEGRAM_CHAT_ID` get no reply.
+
+Setup:
+1. Create a bot with **@BotFather**, save the token as the secret `TELEGRAM_BOT_TOKEN`.
+2. Send `/start` to your bot. During the next run it replies with **your chat id** (the id is
+   never written to the Actions log).
+3. Save that number as the secret `TELEGRAM_CHAT_ID`. From the next run on, `/status` works and
+   the success message is delivered.
 
 When notified, connect with `ssh -i oci_ssh ubuntu@<PUBLIC_IP>`.
 
