@@ -405,13 +405,9 @@ def test_telegram_failure_never_breaks_the_run(capsys):
 
 
 @pytest.mark.parametrize("key,hint", [
-    ("-----BEGIN PUBLIC KEY-----
-abc
------END PUBLIC KEY-----", "PUBLIC"),
+    ("-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----", "PUBLIC"),
     ("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "whole .pem"),
-    ("-----BEGIN ENCRYPTED PRIVATE KEY-----
-x
------END ENCRYPTED PRIVATE KEY-----", "PASSPHRASE"),
+    ("-----BEGIN ENCRYPTED PRIVATE KEY-----\nx\n-----END ENCRYPTED PRIVATE KEY-----", "PASSPHRASE"),
 ])
 def test_private_key_shape_errors(key, hint):
     with pytest.raises(s.ConfigError) as e:
