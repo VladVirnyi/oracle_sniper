@@ -874,7 +874,41 @@ def choose_image(images: Iterable, cfg: Config):
 # --------------------------------------------------------------------------- #
 
 
+def key_fingerprint(private_key_pem: str, passphrase: str | None = None) -> str:
+    """OCI API key fingerprint: MD5 of the DER public key, as aa:bb:..."""
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    key = oci.signer.load_private_key(private_key_pem.strip(), passphrase)
+    der = key.public_key().public_bytes(serialization.Encoding.DER,
+                                        serialization.PublicFormat.SubjectPublicKeyInfo)
+    digest = hashlib.md5(der).hexdigest()  # noqa: S324 - OCI's own fingerprint format
+    return ":".join(digest[i:i + 2] for i in range(0, 32, 2))
+
+
+def preflight(cfg: Config) -> None:
+    """Catch the usual 401 causes locally. Logs only match / mismatch, never values."""
+    checks = [("OCI_USER_OCID", cfg.user, "ocid1.user."),
+              ("OCI_TENANCY_OCID", cfg.tenancy, "ocid1.tenancy.")]
+    for name, value, prefix in checks:
+        if not value.startswith(prefix):
+            raise ConfigError(f"{name} must start with '{prefix}' - check it is the right OCID "
+                              "(user and tenancy swapped?)")
+    if cfg.compartment != cfg.tenancy and not cfg.compartment.startswith("ocid1.compartment."):
+        raise ConfigError("OCI_COMPARTMENT_OCID must start with 'ocid1.compartment.' "
+                          "(or leave it empty to use the tenancy)")
+    fp = cfg.fingerprint.strip().lower()
+    if not re.fullmatch(r"(?:[0-9a-f]{2}:){15}[0-9a-f]{2}", fp):
+        raise ConfigError("OCI_FINGERPRINT must look like 'aa:bb:...' (16 hex pairs) - copy it "
+                          "from My profile > API keys")
+    if key_fingerprint(cfg.private_key, cfg.key_passphrase) != fp:
+        raise ConfigError("OCI_FINGERPRINT does not match OCI_PRIVATE_KEY. Copy the fingerprint "
+                          "shown next to THIS key in My profile > API keys (or upload this key's "
+                          "public part there).")
+    log("Preflight OK: OCID types valid, fingerprint matches the private key.")
+
+
 def make_clients(cfg: Config):
+    preflight(cfg)
     oc = cfg.oci_config()
     oci.config.validate_config(oc)
     # Disable SDK retries: our own loop decides when and how to retry.

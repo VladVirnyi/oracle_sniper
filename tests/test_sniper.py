@@ -413,3 +413,29 @@ def test_private_key_shape_errors(key, hint):
     with pytest.raises(s.ConfigError) as e:
         s.load_config({**ENV, "OCI_PRIVATE_KEY": key})
     assert hint in str(e.value) and "MIIE" not in str(e.value)
+
+
+def _real_key():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                           serialization.NoEncryption()).decode()
+
+
+def test_preflight_fingerprint_match_and_mismatch(capsys):
+    pem = _real_key()
+    good = s.key_fingerprint(pem)
+    s.preflight(s.load_config({**ENV, "OCI_PRIVATE_KEY": pem, "OCI_FINGERPRINT": good}))
+    with pytest.raises(s.ConfigError, match="does not match"):
+        s.preflight(s.load_config({**ENV, "OCI_PRIVATE_KEY": pem}))
+    out = capsys.readouterr().out
+    assert good not in out
+
+
+def test_preflight_rejects_swapped_ocids():
+    pem = _real_key()
+    env = {**ENV, "OCI_PRIVATE_KEY": pem, "OCI_FINGERPRINT": s.key_fingerprint(pem),
+           "OCI_USER_OCID": ENV["OCI_TENANCY_OCID"], "OCI_TENANCY_OCID": ENV["OCI_USER_OCID"]}
+    with pytest.raises(s.ConfigError, match="OCI_USER_OCID"):
+        s.preflight(s.load_config(env))
